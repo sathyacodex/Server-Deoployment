@@ -1,0 +1,1660 @@
+# Combined Deployment Playbook with Git Operations, Environment Files, Nginx, and Tag-Aware Rollback
+# Supports selective service deployment with isolated rollback per service
+
+- name: Deploy Services with Git Pull, Environment Files, Nginx, and Rollback
+  hosts: "{{ target_hosts | default('all_servers') }}"
+  become: "{{ requires_sudo | default(false) }}"
+
+  vars:
+    home_dir: /home/ubuntu
+    backend_dir: "{{ home_dir }}/realm-backend"
+    mqtt_dir: "{{ home_dir }}/Mqtt-Modbus"
+    frontend_dir: "{{ home_dir }}/realm-react-frontend"
+    loki_dir: "{{ home_dir }}/loki-logging"
+    nginx_dir: "{{ home_dir }}/nginx-conf"
+    force_deploy: "{{ force_deploy | default(false) }}"
+
+
+    # Size to check disk validation
+    min_root_space_gb: 5
+    min_docker_space_gb: 10
+    min_home_space_gb: 2
+
+    # Rollback configuration
+    backup_dir: "{{ home_dir }}/.deployment_backups"
+    deployment_timestamp: "{{ ansible_date_time.epoch }}"
+    rollback_enabled: true
+
+    # Service-specific container configurations
+    backend_containers:
+      - name: "eboost_v3_dev"
+        max_startup_time: 60
+      - name: "eboost_celery_worker"
+        max_startup_time: 30
+      - name: "eboost_celery_beat"
+        max_startup_time: 30
+      - name: "redis_dev"
+        max_startup_time: 15
+
+    frontend_containers:
+      - name: "realm-react-frontend"
+        max_startup_time: 90
+
+    mqtt_containers:
+      - name: "eboost-mqtt-client"
+        max_startup_time: 30
+
+    loki_containers:
+      - name: "logmanager-web-backend"
+        max_startup_time: 45
+      - name: "logmanager-promtail"
+        max_startup_time: 30
+      - name: "logmanager-http-ingestor"
+        max_startup_time: 30
+      - name: "logmanager-loki"
+        max_startup_time: 45
+
+    nginx_containers:
+      - name: "nginx-proxy"
+        max_startup_time: 20
+
+    loki_branch: main
+    nginx_branch: develop
+
+  tasks:
+
+    # ==========================================================================
+    # LOAD SECRETS
+    # ==========================================================================
+    - name: Load dev secrets
+      include_vars:
+        file: vars/dev_secrets.yml
+      when: "'dev_server' in group_names"
+      tags: always
+
+    - name: Load prod secrets
+      include_vars:
+        file: vars/prod_secrets.yml
+      when: "'prod_server' in group_names"
+      tags: always
+
+    - name: Load infra secrets
+      include_vars:
+        file: vars/eboost_infra.yml
+      when: "'eboost_infra' in group_names"
+      tags: always
+
+    # ==========================================================================
+    # INITIAL STATUS
+    # ==========================================================================
+    - name: Display deployment start
+      ansible.builtin.debug:
+        msg: "Starting deployment on {{ ansible_host }} using branch {{ deploy_branch }} for {{ env_name | default('UNKNOWN') }} environment"
+      tags: always
+
+    - name: Get current container status before deployment
+      ansible.builtin.command:
+        cmd: docker ps --format "table {{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Status{{ '}}' }}\t{{ '{{' }}.Ports{{ '}}' }}"
+      register: pre_deployment_status
+      changed_when: false
+      tags: always
+
+    - name: Display pre-deployment container status
+      ansible.builtin.debug:
+        msg: "Pre-deployment container status:"
+      tags: always
+
+    - name: Show pre-deployment containers
+      ansible.builtin.debug:
+        var: pre_deployment_status.stdout_lines
+      tags: always
+
+    #    # ==========================================================================
+    #    # PRE DEPLOYMENT (DISK, DOCKER , PORT - CHECK)
+    #    # ==========================================================================
+    #    - name: Check root partition disk space
+    #      shell: df / | tail -1 | awk '{print $4}'
+    #      register: root_space_kb
+    #
+    #    - name: Fail if insufficient root disk space
+    #      fail:
+    #        msg: "Insufficient disk space on root: {{ root_space_kb.stdout | int / 1024 / 1024 }}GB free (minimum 5GB required)"
+    #      when: (root_space_kb.stdout | int / 1024 / 1024) < 5
+    #
+    #    - name: Check Docker service status
+    #      systemd:
+    #        name: docker
+    #      register: docker_service
+    #
+    #    - name: Fail if Docker is not running
+    #      fail:
+    #        msg: "Docker service is not running"
+    #      when: docker_service.status.ActiveState != "active"
+    #
+    #    - name: Test Docker daemon responsiveness
+    #      command: docker ps
+    #      register: docker_test
+    #      timeout: 10
+    #      failed_when: docker_test.rc != 0
+    #
+    #    - name: Check if critical ports are listening
+    #      shell: ss -tuln | grep -E ':(8000|6379|1883|3100|80|443)' | wc -l
+    #      register: ports_listening
+    #
+    #    - name: Warn if ports not listening (might be first deployment)
+    #      debug:
+    #        msg: "WARNING: Not all expected ports are listening. This is normal for first deployment."
+    #      when: ports_listening.stdout | int < 6
+    #
+    #    - name: Set validation status facts
+    #      set_fact:
+    #        disk_validation_passed: "{{ (root_space_kb.stdout | int / 1024 / 1024) >= 5 }}"
+    #        docker_validation_passed: "{{ docker_service.status.ActiveState == 'active' }}"
+    #
+    #    - name: Display validation summary
+    #      debug:
+    #        msg:
+    #          - "======================================================================"
+    #          - "PRE-DEPLOYMENT VALIDATION SUMMARY"
+    #          - "======================================================================"
+    #          - "Disk Space: {{ 'PASS' if disk_validation_passed else 'FAIL' }}"
+    #          - "Docker Health: {{ 'PASS' if docker_validation_passed else 'FAIL' }}"
+    #          - "Port Check: {{ 'PASS' if ports_listening.stdout | int >= 6 else 'WARN' }}"
+    #          - "======================================================================"
+
+    # ==========================================================================
+    # NGINX BACKUP
+    # ==========================================================================
+    - name: Create Nginx backup directory
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ deployment_timestamp }}/nginx"
+        state: directory
+        mode: '0755'
+      when: rollback_enabled
+      tags:
+        - nginx
+        - backup
+
+    - name: Get current git commit for Nginx
+      ansible.builtin.command:
+        cmd: git rev-parse HEAD
+        chdir: "{{ nginx_dir }}"
+      register: nginx_pre_commit
+      changed_when: false
+      become: no
+      when: rollback_enabled
+      failed_when: false
+      tags:
+        - nginx
+        - backup
+
+    - name: Backup Nginx configuration files
+      ansible.builtin.copy:
+        src: "{{ nginx_dir }}/{{ item }}"
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/nginx/{{ item }}.backup"
+        remote_src: yes
+        mode: '0644'
+      loop:
+        - nginx.conf
+        - nginx-container.conf
+        - docker-compose.yml
+      when: rollback_enabled
+      ignore_errors: yes
+      tags:
+        - nginx
+        - backup
+
+    - name: Save Nginx backup metadata
+      ansible.builtin.copy:
+        content: |
+          deployment_timestamp: {{ deployment_timestamp }}
+          deploy_branch: {{ nginx_branch }}
+          nginx_commit: {{ nginx_pre_commit.stdout | default('not-a-git-repo') }}
+          deployment_date: {{ ansible_date_time.iso8601 }}
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/nginx/backup_metadata.yml"
+        mode: '0644'
+      when: rollback_enabled
+      tags:
+        - nginx
+        - backup
+
+    # ==========================================================================
+    # FRONTEND BACKUP
+    # ==========================================================================
+    - name: Create Frontend backup directory
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ deployment_timestamp }}/frontend"
+        state: directory
+        mode: '0755'
+      when: rollback_enabled
+      tags:
+        - frontend
+        - backup
+
+    - name: Get current git commit for Frontend
+      ansible.builtin.command:
+        cmd: git rev-parse HEAD
+        chdir: "{{ frontend_dir }}"
+      register: frontend_pre_commit
+      changed_when: false
+      become: no
+      when: rollback_enabled
+      tags:
+        - frontend
+        - backup
+
+    - name: Backup Frontend environment file
+      ansible.builtin.copy:
+        src: "{{ frontend_dir }}/.env"
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/frontend/frontend.env.backup"
+        remote_src: yes
+        mode: '0600'
+      when: rollback_enabled
+      ignore_errors: yes
+      tags:
+        - frontend
+        - backup
+
+    - name: Save Frontend backup metadata
+      ansible.builtin.copy:
+        content: |
+          deployment_timestamp: {{ deployment_timestamp }}
+          deploy_branch: {{ deploy_branch }}
+          frontend_commit: {{ frontend_pre_commit.stdout }}
+          deployment_date: {{ ansible_date_time.iso8601 }}
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/frontend/backup_metadata.yml"
+        mode: '0644'
+      when: rollback_enabled
+      tags:
+        - frontend
+        - backup
+
+    # ==========================================================================
+    # BACKEND BACKUP
+    # ==========================================================================
+    - name: Create Backend backup directory
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ deployment_timestamp }}/backend"
+        state: directory
+        mode: '0755'
+      when: rollback_enabled
+      tags:
+        - backend
+        - backup
+
+    - name: Get current git commit for Backend
+      ansible.builtin.command:
+        cmd: git rev-parse HEAD
+        chdir: "{{ backend_dir }}"
+      register: backend_pre_commit
+      changed_when: false
+      become: no
+      when: rollback_enabled
+      tags:
+        - backend
+        - backup
+
+    - name: Backup Backend environment file
+      ansible.builtin.copy:
+        src: "{{ backend_dir }}/.env"
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/backend/backend.env.backup"
+        remote_src: yes
+        mode: '0600'
+      when: rollback_enabled
+      ignore_errors: yes
+      tags:
+        - backend
+        - backup
+
+    - name: Save Backend backup metadata
+      ansible.builtin.copy:
+        content: |
+          deployment_timestamp: {{ deployment_timestamp }}
+          deploy_branch: {{ deploy_branch }}
+          backend_commit: {{ backend_pre_commit.stdout }}
+          deployment_date: {{ ansible_date_time.iso8601 }}
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/backend/backup_metadata.yml"
+        mode: '0644'
+      when: rollback_enabled
+      tags:
+        - backend
+        - backup
+
+    # ==========================================================================
+    # MQTT BACKUP
+    # ==========================================================================
+    - name: Create MQTT backup directory
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ deployment_timestamp }}/mqtt"
+        state: directory
+        mode: '0755'
+      when: rollback_enabled
+      tags:
+        - mqtt
+        - backup
+
+    - name: Get current git commit for MQTT
+      ansible.builtin.command:
+        cmd: git rev-parse HEAD
+        chdir: "{{ mqtt_dir }}"
+      register: mqtt_pre_commit
+      changed_when: false
+      become: no
+      when: rollback_enabled
+      tags:
+        - mqtt
+        - backup
+
+    - name: Backup MQTT environment file
+      ansible.builtin.copy:
+        src: "{{ mqtt_dir }}/.env"
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/mqtt/mqtt.env.backup"
+        remote_src: yes
+        mode: '0600'
+      when: rollback_enabled
+      ignore_errors: yes
+      tags:
+        - mqtt
+        - backup
+
+    - name: Save MQTT backup metadata
+      ansible.builtin.copy:
+        content: |
+          deployment_timestamp: {{ deployment_timestamp }}
+          deploy_branch: {{ deploy_branch }}
+          mqtt_commit: {{ mqtt_pre_commit.stdout }}
+          deployment_date: {{ ansible_date_time.iso8601 }}
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/mqtt/backup_metadata.yml"
+        mode: '0644'
+      when: rollback_enabled
+      tags:
+        - mqtt
+        - backup
+
+    # ==========================================================================
+    # LOKI BACKUP
+    # ==========================================================================
+    - name: Create Loki backup directory
+      ansible.builtin.file:
+        path: "{{ backup_dir }}/{{ deployment_timestamp }}/loki"
+        state: directory
+        mode: '0755'
+      when: rollback_enabled
+      tags:
+        - loki
+        - backup
+
+    - name: Get current git commit for Loki
+      ansible.builtin.command:
+        cmd: git rev-parse HEAD
+        chdir: "{{ loki_dir }}"
+      register: loki_pre_commit
+      changed_when: false
+      become: no
+      when: rollback_enabled
+      tags:
+        - loki
+        - backup
+
+    - name: Save Loki backup metadata
+      ansible.builtin.copy:
+        content: |
+          deployment_timestamp: {{ deployment_timestamp }}
+          deploy_branch: {{ loki_branch }}
+          loki_commit: {{ loki_pre_commit.stdout }}
+          deployment_date: {{ ansible_date_time.iso8601 }}
+        dest: "{{ backup_dir }}/{{ deployment_timestamp }}/loki/backup_metadata.yml"
+        mode: '0644'
+      when: rollback_enabled
+      tags:
+        - loki
+        - backup
+
+    # ==========================================================================
+    # NGINX GIT OPERATIONS
+    # ==========================================================================
+    - name: Check if Nginx directory is a git repository
+      ansible.builtin.stat:
+        path: "{{ nginx_dir }}/.git"
+      register: nginx_git_check
+      tags:
+        - nginx
+        - git
+
+    - name: Check current Nginx branch
+      ansible.builtin.command:
+        cmd: git rev-parse --abbrev-ref HEAD
+        chdir: "{{ nginx_dir }}"
+      register: nginx_current_branch
+      changed_when: false
+      check_mode: no
+      become: no
+      when: nginx_git_check.stat.exists
+      tags:
+        - nginx
+        - git
+
+    - name: Fetch latest Nginx changes
+      ansible.builtin.command:
+        cmd: git fetch origin
+        chdir: "{{ nginx_dir }}"
+      changed_when: false
+      check_mode: no
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      when:
+        - nginx_git_check.stat.exists
+        - not ansible_check_mode
+      tags:
+        - nginx
+        - git
+
+
+    - name: Check if Nginx updates are available
+      ansible.builtin.shell:
+        cmd: |
+          git rev-list HEAD..origin/{{ nginx_branch }} --count
+        chdir: "{{ nginx_dir }}"
+      register: nginx_commits_behind
+      changed_when: false
+      check_mode: no
+      become: no
+      when: nginx_git_check.stat.exists
+      tags:
+        - nginx
+        - git
+
+    - name: Checkout and pull Nginx branch
+      ansible.builtin.shell:
+        cmd: git checkout {{ nginx_branch }} && git pull origin {{ nginx_branch }}
+        chdir: "{{ nginx_dir }}"
+      register: nginx_pull
+      changed_when: "'Already up to date' not in nginx_pull.stdout"
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      when: nginx_git_check.stat.exists
+      tags:
+        - nginx
+        - git
+
+    - name: Set nginx_pull changed status for non-git setup
+      ansible.builtin.set_fact:
+        nginx_pull:
+          changed: true
+      when: not nginx_git_check.stat.exists
+      tags:
+        - nginx
+        - git
+
+    - name: Nginx git status
+      ansible.builtin.debug:
+        msg: "Nginx: {{ nginx_commits_behind.stdout | default('N/A') }} commits behind - {{ 'will be updated' if ansible_check_mode else 'updated' }}"
+      when:
+        - nginx_git_check.stat.exists
+        - nginx_commits_behind.stdout | int > 0
+      tags: nginx
+
+    - name: Nginx git status (up to date)
+      ansible.builtin.debug:
+        msg: "Nginx: {{ 'Already up to date' if nginx_git_check.stat.exists else 'Not a git repository - will deploy existing config' }}"
+      when:
+        - nginx_git_check.stat.exists
+        - nginx_commits_behind.stdout | int == 0
+      tags: nginx
+
+    # ==========================================================================
+    # FRONTEND GIT OPERATIONS
+    # ==========================================================================
+    - name: Check current Frontend branch
+      ansible.builtin.command:
+        cmd: git rev-parse --abbrev-ref HEAD
+        chdir: "{{ frontend_dir }}"
+      register: frontend_current_branch
+      changed_when: false
+      check_mode: no
+      become: no
+      tags:
+        - frontend
+        - git
+
+    - name: Fetch latest Frontend changes
+      ansible.builtin.command:
+        cmd: git fetch origin
+        chdir: "{{ frontend_dir }}"
+      changed_when: false
+      check_mode: no
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      async: "{{ 300 if not ansible_check_mode else 0 }}"
+      poll: "{{ 5 if not ansible_check_mode else 0 }}"
+      tags:
+        - frontend
+        - git
+
+    - name: Check if Frontend updates are available
+      ansible.builtin.shell:
+        cmd: |
+          git rev-list HEAD..origin/{{ deploy_branch }} --count
+        chdir: "{{ frontend_dir }}"
+      register: frontend_commits_behind
+      changed_when: false
+      check_mode: no
+      become: no
+      tags:
+        - frontend
+        - git
+
+    - name: Checkout and pull Frontend branch
+      ansible.builtin.shell:
+        cmd: git checkout {{ deploy_branch }} && git pull origin {{ deploy_branch }}
+        chdir: "{{ frontend_dir }}"
+      register: frontend_pull
+      changed_when: "'Already up to date' not in frontend_pull.stdout"
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      tags:
+        - frontend
+        - git
+
+    - name: Frontend git status
+      ansible.builtin.debug:
+        msg: "Frontend: {{ frontend_commits_behind.stdout }} commits behind - {{ 'will be updated' if ansible_check_mode else 'updated' }}"
+      when: frontend_commits_behind.stdout | int > 0
+      tags: frontend
+
+    - name: Frontend git status (up to date)
+      ansible.builtin.debug:
+        msg: "Frontend: Already up to date"
+      when: frontend_commits_behind.stdout | int == 0
+      tags: frontend
+
+    # ==========================================================================
+    # BACKEND GIT OPERATIONS
+    # ==========================================================================
+    - name: Check current backend branch
+      ansible.builtin.command:
+        cmd: git rev-parse --abbrev-ref HEAD
+        chdir: "{{ backend_dir }}"
+      register: backend_current_branch
+      changed_when: false
+      check_mode: no
+      become: no
+      tags:
+        - backend
+        - git
+
+    - name: Fetch latest backend changes
+      ansible.builtin.command:
+        cmd: git fetch origin
+        chdir: "{{ backend_dir }}"
+      changed_when: false
+      check_mode: no
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      async: "{{ 300 if not ansible_check_mode else 0 }}"
+      poll: "{{ 5 if not ansible_check_mode else 0 }}"
+      tags:
+        - backend
+        - git
+
+    - name: Check if backend updates are available
+      ansible.builtin.shell:
+        cmd: |
+          git rev-list HEAD..origin/{{ deploy_branch }} --count
+        chdir: "{{ backend_dir }}"
+      register: backend_commits_behind
+      changed_when: false
+      check_mode: no
+      become: no
+      tags:
+        - backend
+        - git
+
+    - name: Checkout and pull backend branch
+      ansible.builtin.shell:
+        cmd: git checkout {{ deploy_branch }} && git pull origin {{ deploy_branch }}
+        chdir: "{{ backend_dir }}"
+      register: backend_pull
+      changed_when: "'Already up to date' not in backend_pull.stdout"
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      tags:
+        - backend
+        - git
+
+    - name: Backend git status
+      ansible.builtin.debug:
+        msg: "Backend: {{ backend_commits_behind.stdout }} commits behind - {{ 'will be updated' if ansible_check_mode else 'updated' }}"
+      when: backend_commits_behind.stdout | int > 0
+      tags: backend
+
+    - name: Backend git status (up to date)
+      ansible.builtin.debug:
+        msg: "Backend: Already up to date"
+      when: backend_commits_behind.stdout | int == 0
+      tags: backend
+
+    # ==========================================================================
+    # MQTT GIT OPERATIONS
+    # ==========================================================================
+    - name: Check current MQTT branch
+      ansible.builtin.command:
+        cmd: git rev-parse --abbrev-ref HEAD
+        chdir: "{{ mqtt_dir }}"
+      register: mqtt_current_branch
+      changed_when: false
+      check_mode: no
+      become: no
+      tags:
+        - mqtt
+        - git
+
+    - name: Fetch latest MQTT changes
+      ansible.builtin.command:
+        cmd: git fetch origin
+        chdir: "{{ mqtt_dir }}"
+      changed_when: false
+      check_mode: no
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      async: "{{ 300 if not ansible_check_mode else 0 }}"
+      poll: "{{ 5 if not ansible_check_mode else 0 }}"
+      tags:
+        - mqtt
+        - git
+
+    - name: Check if MQTT updates are available
+      ansible.builtin.shell:
+        cmd: |
+          git rev-list HEAD..origin/{{ deploy_branch }} --count
+        chdir: "{{ mqtt_dir }}"
+      register: mqtt_commits_behind
+      changed_when: false
+      check_mode: no
+      become: no
+      tags:
+        - mqtt
+        - git
+
+    - name: Checkout and pull MQTT branch
+      ansible.builtin.shell:
+        cmd: git checkout {{ deploy_branch }} && git pull origin {{ deploy_branch }}
+        chdir: "{{ mqtt_dir }}"
+      register: mqtt_pull
+      changed_when: "'Already up to date' not in mqtt_pull.stdout"
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      tags:
+        - mqtt
+        - git
+
+    - name: MQTT git status
+      ansible.builtin.debug:
+        msg: "MQTT: {{ mqtt_commits_behind.stdout }} commits behind - {{ 'will be updated' if ansible_check_mode else 'updated' }}"
+      when: mqtt_commits_behind.stdout | int > 0
+      tags: mqtt
+
+    - name: MQTT git status (up to date)
+      ansible.builtin.debug:
+        msg: "MQTT: Already up to date"
+      when: mqtt_commits_behind.stdout | int == 0
+      tags: mqtt
+
+    # ==========================================================================
+    # LOKI GIT OPERATIONS
+    # ==========================================================================
+    - name: Check current Loki branch
+      ansible.builtin.command:
+        cmd: git rev-parse --abbrev-ref HEAD
+        chdir: "{{ loki_dir }}"
+      register: loki_current_branch
+      changed_when: false
+      check_mode: no
+      become: no
+      tags:
+        - loki
+        - git
+
+    - name: Fetch latest Loki changes
+      ansible.builtin.command:
+        cmd: git fetch origin
+        chdir: "{{ loki_dir }}"
+      changed_when: false
+      check_mode: no
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      async: "{{ 300 if not ansible_check_mode else 0 }}"
+      poll: "{{ 5 if not ansible_check_mode else 0 }}"
+      tags:
+        - loki
+        - git
+
+    - name: Check if Loki updates are available
+      ansible.builtin.shell:
+        cmd: |
+          git rev-list HEAD..origin/{{ loki_branch }} --count
+        chdir: "{{ loki_dir }}"
+      register: loki_commits_behind
+      changed_when: false
+      check_mode: no
+      become: no
+      tags:
+        - loki
+        - git
+
+    - name: Checkout and pull Loki branch
+      ansible.builtin.shell:
+        cmd: git checkout {{ loki_branch }} && git pull origin {{ loki_branch }}
+        chdir: "{{ loki_dir }}"
+      register: loki_pull
+      changed_when: "'Already up to date' not in loki_pull.stdout"
+      become: no
+      environment:
+        GIT_TERMINAL_PROMPT: "0"
+      tags:
+        - loki
+        - git
+
+    - name: Loki git status
+      ansible.builtin.debug:
+        msg: "Loki: {{ loki_commits_behind.stdout }} commits behind - {{ 'will be updated' if ansible_check_mode else 'updated' }}"
+      when: loki_commits_behind.stdout | int > 0
+      tags: loki
+
+    - name: Loki git status (up to date)
+      ansible.builtin.debug:
+        msg: "Loki: Already up to date"
+      when: loki_commits_behind.stdout | int == 0
+      tags: loki
+
+    # ==========================================================================
+    # DEPLOY ENVIRONMENT FILES
+    # ==========================================================================
+    - name: Deploy Backend environment file
+      ansible.builtin.template:
+        src: templates/backend.env.j2
+        dest: "{{ backend_dir }}/.env"
+        mode: '0600'
+        backup: yes
+      tags:
+        - backend
+        - env_files
+
+    - name: Deploy MQTT environment file
+      ansible.builtin.template:
+        src: templates/mqtt.env.j2
+        dest: "{{ mqtt_dir }}/.env"
+        mode: '0600'
+        backup: yes
+      tags:
+        - mqtt
+        - env_files
+
+    - name: Deploy Frontend environment file
+      ansible.builtin.template:
+        src: templates/frontend.env.j2
+        dest: "{{ frontend_dir }}/.env"
+        mode: '0600'
+        backup: yes
+      tags:
+        - frontend
+        - env_files
+
+    # ==========================================================================
+    # FRONTEND DEPLOYMENT
+    # ==========================================================================
+    - name: Build and start Frontend service
+      ansible.builtin.command:
+        cmd: docker compose up -d --build
+        chdir: "{{ frontend_dir }}"
+      when:
+        - not ansible_check_mode
+        - (frontend_pull.changed) or (force_deploy | bool)
+      register: frontend_up
+      changed_when: true
+      tags: frontend
+
+    - name: Frontend deployment status (check mode)
+      ansible.builtin.debug:
+        msg: "Frontend will be {{ 'restarted (code changes detected)' if frontend_commits_behind.stdout | int > 0 else 'skipped (no changes)' }}"
+      when: ansible_check_mode
+      tags: frontend
+
+    # ==========================================================================
+    # BACKEND DEPLOYMENT
+    # ==========================================================================
+    - name: Stop backend services
+      ansible.builtin.command:
+        cmd: docker compose down
+        chdir: "{{ backend_dir }}"
+      when:
+        - not ansible_check_mode
+        - backend_pull.changed
+      register: backend_down
+      changed_when: "'Stopping' in backend_down.stderr or 'Removing' in backend_down.stderr"
+      tags: backend
+
+    - name: Build and start backend services
+      ansible.builtin.command:
+        cmd: docker compose up -d --build
+        chdir: "{{ backend_dir }}"
+      when:
+        - not ansible_check_mode
+        - (backend_pull.changed) or (force_deploy | bool)
+      register: backend_up
+      changed_when: true
+      tags: backend
+
+    - name: Backend deployment status (check mode)
+      ansible.builtin.debug:
+        msg: "Backend will be {{ 'restarted (code changes detected)' if backend_commits_behind.stdout | int > 0 else 'skipped (no changes)' }}"
+      when: ansible_check_mode
+      tags: backend
+
+    # ==========================================================================
+    # MQTT DEPLOYMENT
+    # ==========================================================================
+    - name: Stop MQTT service
+      ansible.builtin.command:
+        cmd: docker compose down
+        chdir: "{{ mqtt_dir }}"
+      when:
+        - not ansible_check_mode
+        - mqtt_pull.changed
+      register: mqtt_down
+      changed_when: "'Stopping' in mqtt_down.stderr or 'Removing' in mqtt_down.stderr"
+      tags: mqtt
+
+    - name: Build and start MQTT service
+      ansible.builtin.command:
+        cmd: docker compose up -d --build
+        chdir: "{{ mqtt_dir }}"
+      when:
+        - not ansible_check_mode
+        - (mqtt_pull.changed) or (force_deploy | bool)
+      register: mqtt_up
+      changed_when: true
+      tags: mqtt
+
+    - name: MQTT deployment status (check mode)
+      ansible.builtin.debug:
+        msg: "MQTT will be {{ 'restarted (code changes detected)' if mqtt_commits_behind.stdout | int > 0 else 'skipped (no changes)' }}"
+      when: ansible_check_mode
+      tags: mqtt
+
+    # ==========================================================================
+    # LOKI DEPLOYMENT
+    # ==========================================================================
+    - name: Stop Loki service
+      ansible.builtin.command:
+        cmd: docker compose down
+        chdir: "{{ loki_dir }}"
+      when:
+        - not ansible_check_mode
+        - loki_pull.changed
+      register: loki_down
+      changed_when: "'Stopping' in loki_down.stderr or 'Removing' in loki_down.stderr"
+      tags: loki
+
+    - name: Build and start Loki service
+      ansible.builtin.command:
+        cmd: docker compose up -d --build
+        chdir: "{{ loki_dir }}"
+      when:
+        - not ansible_check_mode
+        - (loki_pull.changed) or (force_deploy | bool)
+      register: loki_up
+      changed_when: true
+      tags: loki
+
+    - name: Loki deployment status (check mode)
+      ansible.builtin.debug:
+        msg: "Loki will be {{ 'restarted (code changes detected)' if loki_commits_behind.stdout | int > 0 else 'skipped (no changes)' }}"
+      when: ansible_check_mode
+      tags: loki
+    # ==========================================================================
+    # NGINX DEPLOYMENT (Deploy first as it's the reverse proxy)
+    # ==========================================================================
+
+    - name: Create required networks if they don't exist
+      ansible.builtin.shell:
+        cmd: |
+          docker network create loki-logging_loki-network 2>/dev/null || true
+          docker network create eboost-backend-net 2>/dev/null || true
+      when:
+        - not ansible_check_mode
+        - ((nginx_pull.changed) or (force_deploy | bool))
+      changed_when: false
+      tags: nginx
+
+    - name: Build and start Nginx
+      ansible.builtin.shell:
+        cmd: |
+          cd {{ nginx_dir }}
+          docker compose down 2>/dev/null || true
+          docker build -t nginx-eboost-dev:latest .
+          docker compose up -d
+      when:
+        - not ansible_check_mode
+        - ((nginx_pull.changed) or (force_deploy | bool))
+      register: nginx_result
+      changed_when: true
+      tags: nginx
+
+    # ==========================================================================
+    # CONTAINER HEALTH CHECKS - NGINX
+    # ==========================================================================
+    - name: Create loki network if it doesn't exist
+      ansible.builtin.shell:
+        cmd: docker network create loki-logging_loki-network 2>/dev/null || true
+      when:
+        - not ansible_check_mode
+        - ((nginx_pull.changed) or (force_deploy | bool))
+      changed_when: false
+      tags: nginx
+
+    - name: Fix image name in docker-compose.yml
+      ansible.builtin.replace:
+        path: "{{ nginx_dir }}/docker-compose.yml"
+        regexp: 'image:\s*nginx-eboost:latest'
+        replace: 'image: nginx-eboost-dev:latest'
+      when:
+        - not ansible_check_mode
+        - ((nginx_pull.changed) or (force_deploy | bool))
+      tags: nginx
+
+    - name: Rebuild and restart Nginx
+      ansible.builtin.shell:
+        cmd: |
+          cd {{ nginx_dir }}
+          docker compose down
+          docker build -t nginx-eboost-dev:latest .
+          docker compose up -d --pull never
+      when:
+        - not ansible_check_mode
+        - ((nginx_pull.changed) or (force_deploy | bool))
+      register: nginx_result
+      changed_when: true
+      tags: nginx
+
+    # ==========================================================================
+    # CONTAINER HEALTH CHECKS - FRONTEND
+    # ==========================================================================
+    - name: Wait for Frontend containers to be running
+      ansible.builtin.shell:
+        cmd: |
+          timeout 90 bash -c '
+            until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+              echo "Waiting for {{ item.name }} to be running..."
+              sleep 5
+            done
+            echo "{{ item.name }} is running"
+          '
+      loop: "{{ frontend_containers }}"
+      register: frontend_container_checks
+      ignore_errors: true
+      when:
+        - not ansible_check_mode
+        - frontend_pull is defined
+        - frontend_pull.changed
+      tags: frontend
+
+    - name: Check for unhealthy Frontend containers
+      ansible.builtin.shell:
+        cmd: |
+          docker ps --filter "name={{ item.name }}" --filter "health=unhealthy" --format "{{ '{{' }}.Names{{ '}}' }}"
+      loop: "{{ frontend_containers }}"
+      register: frontend_unhealthy
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - frontend_pull is defined
+        - frontend_pull.changed
+      tags: frontend
+
+    - name: Check for exited Frontend containers
+      ansible.builtin.shell:
+        cmd: |
+          docker ps -a --filter "name={{ item.name }}" --filter "status=exited" --format "{{ '{{' }}.Names{{ '}}' }}: {{ '{{' }}.Status{{ '}}' }}"
+      loop: "{{ frontend_containers }}"
+      register: frontend_exited
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - frontend_pull is defined
+        - frontend_pull.changed
+      tags: frontend
+
+    - name: Evaluate Frontend deployment health
+      ansible.builtin.set_fact:
+        frontend_deployment_failed: >-
+          {{
+            (frontend_container_checks.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list | length > 0) or
+            (frontend_unhealthy.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | select | list | length > 0) or
+            (frontend_exited.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | select | list | length > 0)
+          }}
+      when:
+        - not ansible_check_mode
+        - frontend_pull is defined
+        - frontend_pull.changed
+      tags: frontend
+
+    - name: Display Frontend health status
+      ansible.builtin.debug:
+        msg: "Frontend deployment health: {{ 'FAILED - Rollback will be triggered' if frontend_deployment_failed else 'SUCCESS' }}"
+      when:
+        - not ansible_check_mode
+        - frontend_pull is defined
+        - frontend_pull.changed
+      tags: frontend
+
+    # ==========================================================================
+    # CONTAINER HEALTH CHECKS - BACKEND
+    # ==========================================================================
+    - name: Wait for Backend containers to be running
+      ansible.builtin.shell:
+        cmd: |
+          timeout 60 bash -c '
+            until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+              echo "Waiting for {{ item.name }} to be running..."
+              sleep 5
+            done
+            echo "{{ item.name }} is running"
+          '
+      loop: "{{ backend_containers }}"
+      register: backend_container_checks
+      ignore_errors: true
+      when:
+        - not ansible_check_mode
+        - backend_pull is defined
+        - backend_pull.changed
+      tags: backend
+
+    - name: Check for unhealthy Backend containers
+      ansible.builtin.shell:
+        cmd: |
+          docker ps --filter "name={{ item.name }}" --filter "health=unhealthy" --format "{{ '{{' }}.Names{{ '}}' }}"
+      loop: "{{ backend_containers }}"
+      register: backend_unhealthy
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - backend_pull is defined
+        - backend_pull.changed
+      tags: backend
+
+    - name: Check for exited Backend containers
+      ansible.builtin.shell:
+        cmd: |
+          docker ps -a --filter "name={{ item.name }}" --filter "status=exited" --format "{{ '{{' }}.Names{{ '}}' }}: {{ '{{' }}.Status{{ '}}' }}"
+      loop: "{{ backend_containers }}"
+      register: backend_exited
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - backend_pull is defined
+        - backend_pull.changed
+      tags: backend
+
+    - name: Evaluate Backend deployment health
+      ansible.builtin.set_fact:
+        backend_deployment_failed: >-
+          {{
+            (backend_container_checks.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list | length > 0) or
+            (backend_unhealthy.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | select | list | length > 0) or
+            (backend_exited.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | select | list | length > 0)
+          }}
+      when:
+        - not ansible_check_mode
+        - backend_pull is defined
+        - backend_pull.changed
+      tags: backend
+
+    - name: Display Backend health status
+      ansible.builtin.debug:
+        msg: "Backend deployment health: {{ 'FAILED - Rollback will be triggered' if backend_deployment_failed else 'SUCCESS' }}"
+      when:
+        - not ansible_check_mode
+        - backend_pull is defined
+        - backend_pull.changed
+      tags: backend
+
+    # ==========================================================================
+    # CONTAINER HEALTH CHECKS - MQTT
+    # ==========================================================================
+    - name: Wait for MQTT containers to be running
+      ansible.builtin.shell:
+        cmd: |
+          timeout 60 bash -c '
+            until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+              echo "Waiting for {{ item.name }} to be running..."
+              sleep 5
+            done
+            echo "{{ item.name }} is running"
+          '
+      loop: "{{ mqtt_containers }}"
+      register: mqtt_container_checks
+      ignore_errors: true
+      when:
+        - not ansible_check_mode
+        - mqtt_pull is defined
+        - mqtt_pull.changed
+      tags: mqtt
+
+    - name: Check for unhealthy MQTT containers
+      ansible.builtin.shell:
+        cmd: |
+          docker ps --filter "name={{ item.name }}" --filter "health=unhealthy" --format "{{ '{{' }}.Names{{ '}}' }}"
+      loop: "{{ mqtt_containers }}"
+      register: mqtt_unhealthy
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - mqtt_pull is defined
+        - mqtt_pull.changed
+      tags: mqtt
+
+    - name: Check for exited MQTT containers
+      ansible.builtin.shell:
+        cmd: |
+          docker ps -a --filter "name={{ item.name }}" --filter "status=exited" --format "{{ '{{' }}.Names{{ '}}' }}: {{ '{{' }}.Status{{ '}}' }}"
+      loop: "{{ mqtt_containers }}"
+      register: mqtt_exited
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - mqtt_pull is defined
+        - mqtt_pull.changed
+      tags: mqtt
+
+    - name: Evaluate MQTT deployment health
+      ansible.builtin.set_fact:
+        mqtt_deployment_failed: >-
+          {{
+            (mqtt_container_checks.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list | length > 0) or
+            (mqtt_unhealthy.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | select | list | length > 0) or
+            (mqtt_exited.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | select | list | length > 0)
+          }}
+      when:
+        - not ansible_check_mode
+        - mqtt_pull is defined
+        - mqtt_pull.changed
+      tags: mqtt
+
+    - name: Display MQTT health status
+      ansible.builtin.debug:
+        msg: "MQTT deployment health: {{ 'FAILED - Rollback will be triggered' if mqtt_deployment_failed else 'SUCCESS' }}"
+      when:
+        - not ansible_check_mode
+        - mqtt_pull is defined
+        - mqtt_pull.changed
+      tags: mqtt
+
+    # ==========================================================================
+    # CONTAINER HEALTH CHECKS - LOKI
+    # ==========================================================================
+    - name: Wait for Loki containers to be running
+      ansible.builtin.shell:
+        cmd: |
+          timeout 60 bash -c '
+            until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+              echo "Waiting for {{ item.name }} to be running..."
+              sleep 5
+            done
+            echo "{{ item.name }} is running"
+          '
+      loop: "{{ loki_containers }}"
+      register: loki_container_checks
+      ignore_errors: true
+      when:
+        - not ansible_check_mode
+        - loki_pull is defined
+        - loki_pull.changed
+      tags: loki
+
+    - name: Check for unhealthy Loki containers
+      ansible.builtin.shell:
+        cmd: |
+          docker ps --filter "name={{ item.name }}" --filter "health=unhealthy" --format "{{ '{{' }}.Names{{ '}}' }}"
+      loop: "{{ loki_containers }}"
+      register: loki_unhealthy
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - loki_pull is defined
+        - loki_pull.changed
+      tags: loki
+
+    - name: Check for exited Loki containers
+      ansible.builtin.shell:
+        cmd: |
+          docker ps -a --filter "name={{ item.name }}" --filter "status=exited" --format "{{ '{{' }}.Names{{ '}}' }}: {{ '{{' }}.Status{{ '}}' }}"
+      loop: "{{ loki_containers }}"
+      register: loki_exited
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - loki_pull is defined
+        - loki_pull.changed
+      tags: loki
+
+    - name: Evaluate Loki deployment health
+      ansible.builtin.set_fact:
+        loki_deployment_failed: >-
+          {{
+            (loki_container_checks.results | default([]) | selectattr('rc', 'defined') | selectattr('rc', 'ne', 0) | list | length > 0) or
+            (loki_unhealthy.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | select | list | length > 0) or
+            (loki_exited.results | default([]) | selectattr('stdout', 'defined') | map(attribute='stdout') | select | list | length > 0)
+          }}
+      when:
+        - not ansible_check_mode
+        - loki_pull is defined
+        - loki_pull.changed
+      tags: loki
+
+    - name: Display Loki health status
+      ansible.builtin.debug:
+        msg: "Loki deployment health: {{ 'FAILED - Rollback will be triggered' if loki_deployment_failed else 'SUCCESS' }}"
+      when:
+        - not ansible_check_mode
+        - loki_pull is defined
+        - loki_pull.changed
+      tags: loki
+
+    # ==========================================================================
+    # NGINX ROLLBACK
+    # ==========================================================================
+    - name: Execute Nginx rollback if deployment failed
+      block:
+        - name: Display Nginx rollback initiation
+          ansible.builtin.debug:
+            msg:
+              - "======================================================================"
+              - "NGINX DEPLOYMENT FAILURE - INITIATING ROLLBACK"
+              - "======================================================================"
+              - "Rolling back to backup: {{ deployment_timestamp }}"
+              - "======================================================================"
+
+        - name: Stop Nginx service before rollback
+          ansible.builtin.command:
+            cmd: docker compose down
+            chdir: "{{ nginx_dir }}"
+          ignore_errors: yes
+
+        - name: Rollback Nginx to previous commit
+          ansible.builtin.command:
+            cmd: git reset --hard {{ nginx_pre_commit.stdout }}
+            chdir: "{{ nginx_dir }}"
+          become: no
+          when: nginx_pre_commit.stdout is defined
+
+        - name: Restore Nginx configuration files
+          ansible.builtin.copy:
+            src: "{{ backup_dir }}/{{ deployment_timestamp }}/nginx/{{ item }}.backup"
+            dest: "{{ nginx_dir }}/{{ item }}"
+            remote_src: yes
+            mode: '0644'
+          loop:
+            - nginx.conf
+            - nginx-container.conf
+            - docker-compose.yml
+          ignore_errors: yes
+
+        - name: Restart Nginx service after rollback
+          ansible.builtin.command:
+            cmd: docker compose up -d --build
+            chdir: "{{ nginx_dir }}"
+
+        - name: Wait for Nginx rollback to stabilize
+          ansible.builtin.pause:
+            seconds: 20
+
+        - name: Verify Nginx rollback container status
+          ansible.builtin.shell:
+            cmd: |
+              timeout 30 bash -c '
+                until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+                  sleep 5
+                done
+              '
+          loop: "{{ nginx_containers }}"
+          ignore_errors: yes
+
+        - name: Fail playbook after Nginx rollback
+          ansible.builtin.fail:
+            msg: |
+              ====================================================================
+              NGINX DEPLOYMENT FAILED AND ROLLED BACK
+              ====================================================================
+              The deployment encountered critical failures and has been rolled back.
+              Backup location: {{ backup_dir }}/{{ deployment_timestamp }}/nginx
+              ====================================================================
+
+      when:
+        - not ansible_check_mode
+        - nginx_deployment_failed is defined
+        - nginx_deployment_failed
+        - rollback_enabled
+      tags:
+        - nginx
+
+    # ==========================================================================
+    # FRONTEND ROLLBACK
+    # ==========================================================================
+    - name: Execute Frontend rollback if deployment failed
+      block:
+        - name: Display Frontend rollback initiation
+          ansible.builtin.debug:
+            msg:
+              - "======================================================================"
+              - "FRONTEND DEPLOYMENT FAILURE - INITIATING ROLLBACK"
+              - "======================================================================"
+              - "Rolling back to backup: {{ deployment_timestamp }}"
+              - "======================================================================"
+
+        - name: Stop Frontend service before rollback
+          ansible.builtin.command:
+            cmd: docker compose down
+            chdir: "{{ frontend_dir }}"
+          ignore_errors: yes
+
+        - name: Rollback Frontend to previous commit
+          ansible.builtin.command:
+            cmd: git reset --hard {{ frontend_pre_commit.stdout }}
+            chdir: "{{ frontend_dir }}"
+          become: no
+
+        - name: Restore Frontend environment file
+          ansible.builtin.copy:
+            src: "{{ backup_dir }}/{{ deployment_timestamp }}/frontend/frontend.env.backup"
+            dest: "{{ frontend_dir }}/.env"
+            remote_src: yes
+            mode: '0600'
+          ignore_errors: yes
+
+        - name: Restart Frontend service after rollback
+          ansible.builtin.command:
+            cmd: docker compose up -d --build
+            chdir: "{{ frontend_dir }}"
+
+        - name: Wait for Frontend rollback to stabilize
+          ansible.builtin.pause:
+            seconds: 30
+
+        - name: Verify Frontend rollback container status
+          ansible.builtin.shell:
+            cmd: |
+              timeout 60 bash -c '
+                until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+                  sleep 5
+                done
+              '
+          loop: "{{ frontend_containers }}"
+          ignore_errors: yes
+
+        - name: Fail playbook after Frontend rollback
+          ansible.builtin.fail:
+            msg: |
+              ====================================================================
+              FRONTEND DEPLOYMENT FAILED AND ROLLED BACK
+              ====================================================================
+              The deployment encountered critical failures and has been rolled back.
+              Backup location: {{ backup_dir }}/{{ deployment_timestamp }}/frontend
+              ====================================================================
+
+      when:
+        - not ansible_check_mode
+        - frontend_deployment_failed is defined
+        - frontend_deployment_failed
+        - rollback_enabled
+      tags:
+        - frontend
+
+    # ==========================================================================
+    # BACKEND ROLLBACK
+    # ==========================================================================
+    - name: Execute Backend rollback if deployment failed
+      block:
+        - name: Display Backend rollback initiation
+          ansible.builtin.debug:
+            msg:
+              - "======================================================================"
+              - "BACKEND DEPLOYMENT FAILURE - INITIATING ROLLBACK"
+              - "======================================================================"
+              - "Rolling back to backup: {{ deployment_timestamp }}"
+              - "======================================================================"
+
+        - name: Stop Backend services before rollback
+          ansible.builtin.command:
+            cmd: docker compose down
+            chdir: "{{ backend_dir }}"
+          ignore_errors: yes
+
+        - name: Rollback Backend to previous commit
+          ansible.builtin.command:
+            cmd: git reset --hard {{ backend_pre_commit.stdout }}
+            chdir: "{{ backend_dir }}"
+          become: no
+
+        - name: Restore Backend environment file
+          ansible.builtin.copy:
+            src: "{{ backup_dir }}/{{ deployment_timestamp }}/backend/backend.env.backup"
+            dest: "{{ backend_dir }}/.env"
+            remote_src: yes
+            mode: '0600'
+          ignore_errors: yes
+
+        - name: Restart Backend services after rollback
+          ansible.builtin.command:
+            cmd: docker compose up -d --build
+            chdir: "{{ backend_dir }}"
+
+        - name: Wait for Backend rollback to stabilize
+          ansible.builtin.pause:
+            seconds: 30
+
+        - name: Verify Backend rollback container status
+          ansible.builtin.shell:
+            cmd: |
+              timeout 60 bash -c '
+                until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+                  sleep 5
+                done
+              '
+          loop: "{{ backend_containers }}"
+          ignore_errors: yes
+
+        - name: Fail playbook after Backend rollback
+          ansible.builtin.fail:
+            msg: |
+              ====================================================================
+              BACKEND DEPLOYMENT FAILED AND ROLLED BACK
+              ====================================================================
+              The deployment encountered critical failures and has been rolled back.
+              Backup location: {{ backup_dir }}/{{ deployment_timestamp }}/backend
+              ====================================================================
+
+      when:
+        - not ansible_check_mode
+        - backend_deployment_failed is defined
+        - backend_deployment_failed
+        - rollback_enabled
+      tags:
+        - backend
+
+    # ==========================================================================
+    # MQTT ROLLBACK
+    # ==========================================================================
+    - name: Execute MQTT rollback if deployment failed
+      block:
+        - name: Display MQTT rollback initiation
+          ansible.builtin.debug:
+            msg:
+              - "======================================================================"
+              - "MQTT DEPLOYMENT FAILURE - INITIATING ROLLBACK"
+              - "======================================================================"
+              - "Rolling back to backup: {{ deployment_timestamp }}"
+              - "======================================================================"
+
+        - name: Stop MQTT service before rollback
+          ansible.builtin.command:
+            cmd: docker compose down
+            chdir: "{{ mqtt_dir }}"
+          ignore_errors: yes
+
+        - name: Rollback MQTT to previous commit
+          ansible.builtin.command:
+            cmd: git reset --hard {{ mqtt_pre_commit.stdout }}
+            chdir: "{{ mqtt_dir }}"
+          become: no
+
+        - name: Restore MQTT environment file
+          ansible.builtin.copy:
+            src: "{{ backup_dir }}/{{ deployment_timestamp }}/mqtt/mqtt.env.backup"
+            dest: "{{ mqtt_dir }}/.env"
+            remote_src: yes
+            mode: '0600'
+          ignore_errors: yes
+
+        - name: Restart MQTT service after rollback
+          ansible.builtin.command:
+            cmd: docker compose up -d --build
+            chdir: "{{ mqtt_dir }}"
+
+        - name: Wait for MQTT rollback to stabilize
+          ansible.builtin.pause:
+            seconds: 30
+
+        - name: Verify MQTT rollback container status
+          ansible.builtin.shell:
+            cmd: |
+              timeout 60 bash -c '
+                until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+                  sleep 5
+                done
+              '
+          loop: "{{ mqtt_containers }}"
+          ignore_errors: yes
+
+        - name: Fail playbook after MQTT rollback
+          ansible.builtin.fail:
+            msg: |
+              ====================================================================
+              MQTT DEPLOYMENT FAILED AND ROLLED BACK
+              ====================================================================
+              The deployment encountered critical failures and has been rolled back.
+              Backup location: {{ backup_dir }}/{{ deployment_timestamp }}/mqtt
+              ====================================================================
+
+      when:
+        - not ansible_check_mode
+        - mqtt_deployment_failed is defined
+        - mqtt_deployment_failed
+        - rollback_enabled
+      tags:
+        - mqtt
+
+    # ==========================================================================
+    # LOKI ROLLBACK
+    # ==========================================================================
+    - name: Execute Loki rollback if deployment failed
+      block:
+        - name: Display Loki rollback initiation
+          ansible.builtin.debug:
+            msg:
+              - "======================================================================"
+              - "LOKI DEPLOYMENT FAILURE - INITIATING ROLLBACK"
+              - "======================================================================"
+              - "Rolling back to backup: {{ deployment_timestamp }}"
+              - "======================================================================"
+
+        - name: Stop Loki service before rollback
+          ansible.builtin.command:
+            cmd: docker compose down
+            chdir: "{{ loki_dir }}"
+          ignore_errors: yes
+
+        - name: Rollback Loki to previous commit
+          ansible.builtin.command:
+            cmd: git reset --hard {{ loki_pre_commit.stdout }}
+            chdir: "{{ loki_dir }}"
+          become: no
+
+        - name: Restart Loki service after rollback
+          ansible.builtin.command:
+            cmd: docker compose up -d --build
+            chdir: "{{ loki_dir }}"
+
+        - name: Wait for Loki rollback to stabilize
+          ansible.builtin.pause:
+            seconds: 30
+
+        - name: Verify Loki rollback container status
+          ansible.builtin.shell:
+            cmd: |
+              timeout 60 bash -c '
+                until docker inspect --format="{{ '{{' }}.State.Status{{ '}}' }}" {{ item.name }} 2>/dev/null | grep -q "running"; do
+                  sleep 5
+                done
+              '
+          loop: "{{ loki_containers }}"
+          ignore_errors: yes
+
+        - name: Fail playbook after Loki rollback
+          ansible.builtin.fail:
+            msg: |
+              ====================================================================
+              LOKI DEPLOYMENT FAILED AND ROLLED BACK
+              ====================================================================
+              The deployment encountered critical failures and has been rolled back.
+              Backup location: {{ backup_dir }}/{{ deployment_timestamp }}/loki
+              ====================================================================
+
+      when:
+        - not ansible_check_mode
+        - loki_deployment_failed is defined
+        - loki_deployment_failed
+        - rollback_enabled
+      tags:
+        - loki
+
+    # ==========================================================================
+    # SUCCESSFUL DEPLOYMENT SUMMARY
+    # ==========================================================================
+    - name: Get final container status
+      ansible.builtin.shell: |
+        docker ps --format "table {{ '{{' }}.Names{{ '}}' }}\t{{ '{{' }}.Status{{ '}}' }}\t{{ '{{' }}.RunningFor{{ '}}' }}\t{{ '{{' }}.Ports{{ '}}' }}"
+      register: container_status_final
+      changed_when: false
+      when: not ansible_check_mode
+      tags: always
+
+    - name: Display successful deployment summary
+      ansible.builtin.debug:
+        msg:
+          - "======================================================================"
+          - "DEPLOYMENT SUCCESSFUL"
+          - "======================================================================"
+          - "Timestamp: {{ ansible_date_time.iso8601 }}"
+          - "Running containers: {{ (container_status_final.stdout_lines | length) - 1 }}"
+          - "Deployment branch: {{ deploy_branch }}"
+          - "Nginx branch: {{ nginx_branch }}"
+          - "Backup location: {{ backup_dir }}/{{ deployment_timestamp }}"
+          - "======================================================================"
+      when: not ansible_check_mode
+      tags: always
+
+    - name: Show final container status
+      ansible.builtin.debug:
+        var: container_status_final.stdout_lines
+      when: not ansible_check_mode
+      tags: always

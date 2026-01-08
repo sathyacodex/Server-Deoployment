@@ -1,0 +1,22 @@
+# Ansible Deployment Requirements
+# Install with: pip install -r requirements.txt
+
+# Core Ansible
+ansible==12.1.0
+ansible-core==2.19.3
+
+# SSH and Connection Support
+paramiko>=2.12.0
+cryptography>=38.0.0
+
+# Jinja2 (templating - usually comes with Ansible)
+jinja2>=3.1.0
+
+# YAML parsing
+PyYAML>=6.0
+
+# Better terminal output (optional but recommended)
+ansible-lint>=6.0.0  # For linting playbooks
+
+# For better SSH key management
+bcrypt>=4.0.0

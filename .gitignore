@@ -1,0 +1,29 @@
+# Ansible
+.vault_password
+deployments.log
+ansible_detailed.log
+
+# Terraform files (BuildTool) - NEW
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+terraform.tfvars
+tfplan
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets
+DeploymentTool/vars/*_secrets.yml
+**/.env
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/

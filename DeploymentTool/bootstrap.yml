@@ -1,0 +1,404 @@
+---
+- name: Bootstrap New EC2 Instance
+  hosts: "{{ target_hosts | default('all_servers') }}"
+  become: yes
+  gather_facts: yes
+
+  vars:
+    ubuntu_home: /home/ubuntu
+
+    # Repository URLs - UPDATE THESE WITH YOUR ACTUAL REPOS
+    repositories:
+      backend:
+        url: "git@github.com:sequoia-at/realm-backend.git"
+        dest: "{{ ubuntu_home }}/realm-backend"
+        branch: "develop"
+      frontend:
+        url: "git@github.com:sequoia-at/realm-react-frontend.git"
+        dest: "{{ ubuntu_home }}/realm-react-frontend"
+        branch: "develop"
+      mqtt:
+        url: "git@github.com:sequoia-at/Mqtt-Modbus.git"
+        dest: "{{ ubuntu_home }}/Mqtt-Modbus"
+        branch: "develop"
+      loki:
+        url: "git@github.com:sequoia-at/loki-logging.git"
+        dest: "{{ ubuntu_home }}/loki-logging"
+        branch: "main"
+      nginx:
+        url: "git@github.com:sequoia-at/Nginx.git"
+        dest: "{{ ubuntu_home }}/nginx-conf"
+        branch: "develop"
+
+  tasks:
+    # ==========================================================================
+    # SYSTEM UPDATE & DEPENDENCIES
+    # ==========================================================================
+    - name: Wait for cloud-init to finish
+      raw: cloud-init status --wait
+      become: yes
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      retries: 3
+      delay: 10
+
+    - name: Install system dependencies
+      apt:
+        name:
+          - curl
+          - wget
+          - git
+          - vim
+          - htop
+          - net-tools
+          - software-properties-common
+          - apt-transport-https
+          - ca-certificates
+          - gnupg
+          - lsb-release
+          - python3
+          - python3-pip
+          - python3-venv
+        state: present
+        update_cache: no
+      retries: 3
+      delay: 10
+
+    # ==========================================================================
+    # DOCKER INSTALLATION
+    # ==========================================================================
+    - name: Add Docker GPG key
+      apt_key:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        state: present
+
+    - name: Add Docker repository
+      apt_repository:
+        repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+
+    - name: Install Docker with Compose plugin
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: yes
+
+    - name: Start and enable Docker
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add ubuntu user to docker group
+      user:
+        name: ubuntu
+        groups: docker
+        append: yes
+
+    - name: Verify Docker Compose V2 installation
+      command: docker compose version
+      register: docker_compose_version_output
+      changed_when: false
+      become: yes
+      become_user: ubuntu
+
+    - name: Display Docker Compose version
+      debug:
+        msg: "{{ docker_compose_version_output.stdout }}"
+
+    # ==========================================================================
+    # PYTHON DEPENDENCIES
+    # ==========================================================================
+    - name: Upgrade pip
+      pip:
+        name: pip
+        state: latest
+        executable: pip3
+
+    - name: Install Python packages
+      pip:
+        name:
+          - docker>=6.0.0
+          - requests>=2.28.0
+        state: present
+        executable: pip3
+
+    # ==========================================================================
+    # DIRECTORY STRUCTURE
+    # ==========================================================================
+    - name: Create base directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+      loop:
+        - "{{ ubuntu_home }}/environments"
+        - "{{ ubuntu_home }}/.ssh"
+        - "{{ ubuntu_home }}/backups"
+
+    # ==========================================================================
+    # SSH CONFIGURATION FOR GIT
+    # ==========================================================================
+    - name: Set SSH directory permissions
+      file:
+        path: "{{ ubuntu_home }}/.ssh"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0700'
+
+    - name: Create SSH config for GitHub with agent forwarding
+      copy:
+        dest: "{{ ubuntu_home }}/.ssh/config"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0600'
+        content: |
+          Host github.com
+            HostName github.com
+            User git
+            ForwardAgent yes
+            StrictHostKeyChecking no
+
+    - name: Add GitHub to known_hosts
+      shell: ssh-keyscan -H github.com >> {{ ubuntu_home }}/.ssh/known_hosts
+      become: yes
+      become_user: ubuntu
+      args:
+        creates: "{{ ubuntu_home }}/.ssh/known_hosts"
+
+    - name: Fix known_hosts permissions
+      file:
+        path: "{{ ubuntu_home }}/.ssh/known_hosts"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+
+    # ==========================================================================
+    # CLONE REPOSITORIES USING LOCAL GIT WITH AGENT FORWARDING
+    # ==========================================================================
+    - name: Clone repositories using local git connection
+      shell: |
+        if [ ! -d "{{ item.value.dest }}" ]; then
+          git clone -b {{ item.value.branch }} {{ item.value.url }} {{ item.value.dest }}
+        else
+          echo "Directory already exists, skipping clone"
+        fi
+      environment:
+        SSH_AUTH_SOCK: "{{ lookup('env', 'SSH_AUTH_SOCK') }}"
+      loop: "{{ repositories | dict2items }}"
+      become: yes
+      become_user: ubuntu
+      register: git_clone
+      changed_when: "'Cloning into' in git_clone.stdout"
+
+    - name: Display repository clone status
+      debug:
+        msg: "{{ item.item.key }}: {{ 'SUCCESS' if item.rc == 0 else 'FAILED' }}"
+      loop: "{{ git_clone.results }}"
+
+    # ==========================================================================
+    # DOCKER NETWORK
+    # ==========================================================================
+    - name: Install Docker SDK for Python (system-wide)
+      pip:
+        name:
+          - docker>=6.0.0
+          - requests>=2.28.0
+        state: present
+        executable: pip3
+      become: yes
+
+    - name: Reset SSH connection to apply docker group membership
+      meta: reset_connection
+
+    - name: Verify Docker socket is accessible
+      command: docker info
+      become: yes
+      become_user: ubuntu
+      changed_when: false
+      register: docker_info
+
+    - name: Create default Docker network
+      shell: docker network inspect eboost_network >/dev/null 2>&1 || docker network create eboost_network
+      become: yes
+      become_user: ubuntu
+      register: network_result
+      changed_when: "'eboost_network' in network_result.stdout"
+
+    # ==========================================================================
+    # POSTGRESQL CONTAINER SETUP
+    # ==========================================================================
+    - name: Create PostgreSQL data directory
+      file:
+        path: "{{ ubuntu_home }}/postgresql/data"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Create PostgreSQL init script directory
+      file:
+        path: "{{ ubuntu_home }}/postgresql/init"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Create database initialization script
+      copy:
+        dest: "{{ ubuntu_home }}/postgresql/init/01-init-db.sql"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+        content: |
+          -- Create application database
+          CREATE DATABASE eboost_db;
+          
+          -- Create application user
+          CREATE USER eboost_user WITH PASSWORD 'eboost_secure_password_2024';
+          
+          -- Grant privileges
+          GRANT ALL PRIVILEGES ON DATABASE eboost_db TO eboost_user;
+          
+          -- Connect to the database and grant schema privileges
+          \c eboost_db
+          GRANT ALL ON SCHEMA public TO eboost_user;
+
+    - name: Create PostgreSQL docker-compose file
+      copy:
+        dest: "{{ ubuntu_home }}/postgresql/docker-compose.yml"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+        content: |
+          version: '3.8'
+          
+          services:
+            postgres:
+              image: postgres:15-alpine
+              container_name: postgres_main
+              restart: unless-stopped
+              environment:
+                POSTGRES_USER: postgres
+                POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+                POSTGRES_DB: postgres
+                PGDATA: /var/lib/postgresql/data/pgdata
+              ports:
+                - "5432:5432"
+              volumes:
+                - ./data:/var/lib/postgresql/data
+                - ./init:/docker-entrypoint-initdb.d
+              networks:
+                - eboost_network
+              healthcheck:
+                test: ["CMD-SHELL", "pg_isready -U postgres"]
+                interval: 10s
+                timeout: 5s
+                retries: 5
+          
+          networks:
+            eboost_network:
+              external: true
+
+    - name: Create PostgreSQL .env file
+      copy:
+        dest: "{{ ubuntu_home }}/postgresql/.env"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0600'
+        content: |
+          # PostgreSQL superuser password
+          POSTGRES_PASSWORD=P0stgr3s_Sup3r_S3cur3_2024!
+          
+          # Application database credentials (use these in your app)
+          DB_NAME=eboost_db
+          DB_USER=eboost_user
+          DB_PASSWORD=eboost_sat
+          DB_HOST=postgres_main
+          DB_PORT=5432
+
+    - name: Start PostgreSQL container
+      shell: cd {{ ubuntu_home }}/postgresql && docker compose up -d
+      become: yes
+      become_user: ubuntu
+
+    - name: Wait for PostgreSQL to be ready
+      shell: docker exec postgres_main pg_isready -U postgres
+      register: pg_ready
+      until: pg_ready.rc == 0
+      retries: 10
+      delay: 3
+      changed_when: false
+
+    - name: Verify database creation
+      shell: docker exec postgres_main psql -U postgres -lqt | cut -d \| -f 1 | grep -qw eboost_db
+      register: db_check
+      changed_when: false
+      ignore_errors: yes
+
+    # ==========================================================================
+    # SYSTEM OPTIMIZATIONS
+    # ==========================================================================
+    - name: Set Docker logging limits
+      copy:
+        dest: /etc/docker/daemon.json
+        content: |
+          {
+            "log-driver": "json-file",
+            "log-opts": {
+              "max-size": "10m",
+              "max-file": "3"
+            }
+          }
+        mode: '0644'
+      notify: Restart Docker
+
+    - name: Configure system limits
+      pam_limits:
+        domain: '*'
+        limit_type: '-'
+        limit_item: nofile
+        value: '65536'
+
+    # ==========================================================================
+    # VERIFICATION
+    # ==========================================================================
+    - name: Verify Docker is running
+      command: docker ps
+      register: docker_ps
+      changed_when: false
+
+    - name: Verify PostgreSQL is running
+      command: docker ps --filter name=postgres_main --format "{{ '{{' }}.Status{{ '}}' }}"
+      register: pg_status
+      changed_when: false
+
+    - name: Display verification status
+      debug:
+        msg:
+          - "========================================"
+          - "BOOTSTRAP COMPLETED"
+          - "========================================"
+          - "Docker Status: {{ 'Running' if docker_ps.rc == 0 else 'Failed' }}"
+          - "PostgreSQL Status: {{ pg_status.stdout }}"
+          - "Instance Public IP: {{ ansible_host }}"
+          - "========================================"
+
+  handlers:
+    - name: Restart Docker
+      systemd:
+        name: docker
+        state: restarted

@@ -1,0 +1,319 @@
+---
+- name: Create new application environment
+  hosts: dev_server
+  become: no
+
+  vars:
+    base_env_dir: /home/ubuntu/environments
+
+    service_sources:
+      backend:
+        src: /home/ubuntu/realm-backend
+      frontend:
+        src: /home/ubuntu/realm-react-frontend
+      mqtt:
+        src: /home/ubuntu/Mqtt-Modbus
+      loki:
+        src: /home/ubuntu/loki-logging
+
+  vars_prompt:
+    - name: env_name
+      prompt: "Enter environment name"
+      private: no
+
+  pre_tasks:
+    - name: Load vault secrets
+      include_vars:
+        file: vars/dev_secrets.yml
+
+    - name: Check if environment exists
+      stat:
+        path: "{{ base_env_dir }}/{{ env_name }}"
+      register: env_dir
+
+    - name: Fail if environment exists
+      fail:
+        msg: "Environment '{{ env_name }}' already exists"
+      when: env_dir.stat.exists
+
+  tasks:
+    # Collect configuration
+    - pause:
+        prompt: "Enter frontend URL (e.g. http://192.168.1.100:3000)"
+      register: frontend_url_input
+
+    - pause:
+        prompt: "Enter backend URL (e.g. http://192.168.1.100:8000)"
+      register: backend_url_input
+
+    - pause:
+        prompt: "Configure SSH known_hosts? (yes/no)"
+      register: ssh_input
+
+    - pause:
+        prompt: "Database: (1) Create new, (2) Use existing, (3) Skip"
+      register: db_choice_input
+
+    - set_fact:
+        frontend_url: "{{ frontend_url_input.user_input }}"
+        backend_url: "{{ backend_url_input.user_input }}"
+        configure_ssh: "{{ ssh_input.user_input | default('no') }}"
+        db_choice: "{{ db_choice_input.user_input | default('3') }}"
+
+    # Database - Create new
+    - block:
+        - pause:
+            prompt: "Database name"
+          register: db_name_input
+        - pause:
+            prompt: "Database user"
+          register: db_user_input
+        - pause:
+            prompt: "Database password"
+            echo: no
+          register: db_pass_input
+        - pause:
+            prompt: "Database host [localhost]"
+          register: db_host_input
+        - pause:
+            prompt: "Database port [5432]"
+          register: db_port_input
+        - set_fact:
+            db_name: "{{ db_name_input.user_input }}"
+            db_user: "{{ db_user_input.user_input }}"
+            db_password: "{{ db_pass_input.user_input }}"
+            db_host: "{{ db_host_input.user_input if db_host_input.user_input else 'localhost' }}"
+            db_port: "{{ db_port_input.user_input if db_port_input.user_input else '5432' }}"
+            provision_db: true
+      when: db_choice == "1"
+
+    # Database - Use existing
+    - block:
+        - pause:
+            prompt: "Existing database name"
+          register: db_name_input
+        - pause:
+            prompt: "Existing database user"
+          register: db_user_input
+        - pause:
+            prompt: "Existing database password"
+            echo: no
+          register: db_pass_input
+        - pause:
+            prompt: "Database host"
+          register: db_host_input
+        - pause:
+            prompt: "Database port [5432]"
+          register: db_port_input
+        - set_fact:
+            db_name: "{{ db_name_input.user_input }}"
+            db_user: "{{ db_user_input.user_input }}"
+            db_password: "{{ db_pass_input.user_input }}"
+            db_host: "{{ db_host_input.user_input }}"
+            db_port: "{{ db_port_input.user_input if db_port_input.user_input else '5432' }}"
+            provision_db: false
+      when: db_choice == "2"
+
+    # Database - Skip
+    - set_fact:
+        db_name: "{{ env_name }}_db"
+        db_user: "postgres"
+        db_password: "changeme"
+        db_host: "localhost"
+        db_port: "5432"
+        provision_db: false
+      when: db_choice == "3"
+
+    # Additional config
+    - pause:
+        prompt: "Redis host [redis_{{ env_name }}]"
+      register: redis_host_input
+    - pause:
+        prompt: "Redis port [6379]"
+      register: redis_port_input
+    - pause:
+        prompt: "MQTT broker host [localhost]"
+      register: mqtt_host_input
+    - pause:
+        prompt: "MQTT broker port [1883]"
+      register: mqtt_port_input
+    - pause:
+        prompt: "Django SECRET_KEY (blank for auto-generate)"
+      register: secret_key_input
+
+    - set_fact:
+        redis_host: "{{ redis_host_input.user_input if redis_host_input.user_input else 'redis_' + env_name }}"
+        redis_port: "{{ redis_port_input.user_input if redis_port_input.user_input else '6379' }}"
+        mqtt_host: "{{ mqtt_host_input.user_input if mqtt_host_input.user_input else 'localhost' }}"
+        mqtt_port: "{{ mqtt_port_input.user_input if mqtt_port_input.user_input else '1883' }}"
+        secret_key: "{{ secret_key_input.user_input if secret_key_input.user_input else lookup('password', '/dev/null chars=ascii_letters,digits length=50') }}"
+
+    # Extract hostnames
+    - set_fact:
+        backend_host: "{{ backend_url | regex_replace('^https?://', '') | regex_replace(':[0-9]+.*$', '') }}"
+        ws_url: "{{ backend_url | regex_replace('^http', 'ws') }}"
+
+    # SSH known_hosts
+    - block:
+        - file:
+            path: /home/ubuntu/.ssh
+            state: directory
+            mode: '0700'
+        - shell: ssh-keyscan -H github.com >> /home/ubuntu/.ssh/known_hosts 2>/dev/null || true
+          changed_when: false
+      when: configure_ssh == "yes"
+
+    # Create directories
+    - file:
+        path: "{{ base_env_dir }}/{{ env_name }}"
+        state: directory
+        mode: '0755'
+
+    - file:
+        path: "{{ base_env_dir }}/{{ env_name }}/{{ item.key }}"
+        state: directory
+        mode: '0755'
+      loop: "{{ service_sources | dict2items }}"
+
+    - file:
+        path: "{{ base_env_dir }}/{{ env_name }}/{{ item.key }}/logs"
+        state: directory
+        mode: '0755'
+      loop: "{{ service_sources | dict2items }}"
+
+    # Copy files
+    - shell: |
+        # Copy Dockerfile
+        if [ -f "{{ item.value.src }}/Dockerfile" ]; then
+          cp {{ item.value.src }}/Dockerfile {{ base_env_dir }}/{{ env_name }}/{{ item.key }}/
+        fi
+        
+        # Copy compose file (check both naming conventions)
+        if [ -f "{{ item.value.src }}/docker-compose.yml" ]; then
+          cp {{ item.value.src }}/docker-compose.yml {{ base_env_dir }}/{{ env_name }}/{{ item.key }}/
+        elif [ -f "{{ item.value.src }}/compose.yml" ]; then
+          cp {{ item.value.src }}/compose.yml {{ base_env_dir }}/{{ env_name }}/{{ item.key }}/docker-compose.yml
+        elif [ -f "{{ item.value.src }}/docker-compose.yaml" ]; then
+          cp {{ item.value.src }}/docker-compose.yaml {{ base_env_dir }}/{{ env_name }}/{{ item.key }}/docker-compose.yml
+        elif [ -f "{{ item.value.src }}/compose.yaml" ]; then
+          cp {{ item.value.src }}/compose.yaml {{ base_env_dir }}/{{ env_name }}/{{ item.key }}/docker-compose.yml
+        fi
+      loop: "{{ service_sources | dict2items }}"
+      ignore_errors: yes
+
+    # Provision database
+    - block:
+        - shell: sudo -u postgres psql -lqt | cut -d \| -f 1 | grep -qw "{{ db_name }}"
+          register: db_exists
+          failed_when: false
+          changed_when: false
+        - shell: sudo -u postgres createdb "{{ db_name }}"
+          when: db_exists.rc != 0
+          become: yes
+        - shell: sudo -u postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname='{{ db_user }}'"
+          register: user_exists
+          changed_when: false
+        - shell: sudo -u postgres psql -c "CREATE USER {{ db_user }} WITH ENCRYPTED PASSWORD '{{ db_password }}';"
+          when: user_exists.stdout != "1"
+          become: yes
+        - shell: sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE {{ db_name }} TO {{ db_user }};"
+          become: yes
+      when: provision_db | default(false)
+
+    # Backend .env
+    - copy:
+        dest: "{{ base_env_dir }}/{{ env_name }}/backend/.env"
+        mode: '0600'
+        content: |
+          DEBUG=True
+          SECRET_KEY={{ secret_key }}
+          ALLOWED_HOSTS=localhost,127.0.0.1,{{ backend_host }}
+          DATABASE_URL=postgresql://{{ db_user }}:{{ db_password }}@{{ db_host }}:{{ db_port }}/{{ db_name }}
+          REDIS_URL=redis://{{ redis_host }}:{{ redis_port }}/0
+          CELERY_BROKER_URL=redis://{{ redis_host }}:{{ redis_port }}/0
+          CELERY_RESULT_BACKEND=redis://{{ redis_host }}:{{ redis_port }}/0
+          API_URL={{ backend_url }}
+          ENVIRONMENT={{ env_name }}
+
+    # Frontend .env
+    - copy:
+        dest: "{{ base_env_dir }}/{{ env_name }}/frontend/.env"
+        mode: '0600'
+        content: |
+          NODE_ENV=development
+          REACT_APP_API_URL={{ backend_url }}
+          REACT_APP_WS_URL={{ ws_url }}
+          REACT_APP_FRONTEND_URL={{ frontend_url }}
+          REACT_APP_ENVIRONMENT={{ env_name }}
+
+    # MQTT .env
+    - copy:
+        dest: "{{ base_env_dir }}/{{ env_name }}/mqtt/.env"
+        mode: '0600'
+        content: |
+          MQTT_BROKER_HOST={{ mqtt_host }}
+          MQTT_BROKER_PORT={{ mqtt_port }}
+          MQTT_CLIENT_ID={{ env_name }}_mqtt_client
+          MQTT_USER={{ mqtt_username | default('mqtt_user') }}
+          MQTT_PASSWORD={{ mqtt_password | default('changeme') }}
+          MQTT_PUBLISH_TOPIC={{ env_name }}/data/out
+          MQTT_SUBSCRIBE_TOPIC={{ env_name }}/data/in
+          API_BASE_URL={{ backend_url }}
+          ENVIRONMENT={{ env_name }}
+
+    # Loki .env
+    - copy:
+        dest: "{{ base_env_dir }}/{{ env_name }}/loki/.env"
+        mode: '0600'
+        content: |
+          LOKI_PORT=3100
+          ENVIRONMENT={{ env_name }}
+          LOG_ENVIRONMENT={{ env_name }}
+      ignore_errors: yes
+
+    # Deploy script
+    - copy:
+        dest: "{{ base_env_dir }}/{{ env_name }}/deploy.sh"
+        mode: '0755'
+        content: |
+          #!/bin/bash
+          set -e
+          cd {{ base_env_dir }}/{{ env_name }}/backend && docker compose up -d --build
+          cd {{ base_env_dir }}/{{ env_name }}/frontend && docker compose up -d --build
+          cd {{ base_env_dir }}/{{ env_name }}/mqtt && docker compose up -d --build
+          [ -f {{ base_env_dir }}/{{ env_name }}/loki/docker-compose.yml ] && cd {{ base_env_dir }}/{{ env_name }}/loki && docker compose up -d --build || true
+          echo "Deployment complete!"
+          docker ps | grep {{ env_name }}
+
+    # Shutdown script
+    - copy:
+        dest: "{{ base_env_dir }}/{{ env_name }}/shutdown.sh"
+        mode: '0755'
+        content: |
+          #!/bin/bash
+          cd {{ base_env_dir }}/{{ env_name }}/backend && docker compose down
+          cd {{ base_env_dir }}/{{ env_name }}/frontend && docker compose down
+          cd {{ base_env_dir }}/{{ env_name }}/mqtt && docker compose down
+          [ -f {{ base_env_dir }}/{{ env_name }}/loki/docker-compose.yml ] && cd {{ base_env_dir }}/{{ env_name }}/loki && docker compose down || true
+          echo "Shutdown complete!"
+
+    # Info file
+    - copy:
+        dest: "{{ base_env_dir }}/{{ env_name }}/INFO.txt"
+        mode: '0644'
+        content: |
+          Environment: {{ env_name }}
+          Created: {{ ansible_date_time.iso8601 }}
+          Backend: {{ backend_url }}
+          Frontend: {{ frontend_url }}
+          Database: {{ db_name }}@{{ db_host }}:{{ db_port }}
+          Redis: {{ redis_host }}:{{ redis_port }}
+          MQTT: {{ mqtt_host }}:{{ mqtt_port }}
+
+  post_tasks:
+    - debug:
+        msg:
+          - "Environment '{{ env_name }}' created at {{ base_env_dir }}/{{ env_name }}"
+          - "Deploy: cd {{ base_env_dir }}/{{ env_name }} && ./deploy.sh"
+          - "Backend: {{ backend_url }}"
+          - "Frontend: {{ frontend_url }}"
